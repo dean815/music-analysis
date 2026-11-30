@@ -1,7 +1,10 @@
-"""Symbolic analysis of the MusicXML export — keyboard + bass only, no guitar lead.
+"""Symbolic analysis of a MusicXML export: exact notes instead of audio estimates.
 
-Goal: replace the audio-based chord estimates with exact notes from the score,
-then cross-check our D Lydian / turnaround / C# Dorian reading.
+Reports tempo and key markings, where sound starts, a chord per measure with
+Roman numerals, where the tonal centre moves, and two modal tests: natural 4
+vs #4 against --key (the Lydian test) and, when --alt-key is given, b6 vs 6
+against it (the Dorian-vs-Aeolian test). Tempo and key come from the score
+unless --bpm / --key say otherwise; see xml_common.py.
 """
 from __future__ import annotations
 
@@ -12,10 +15,12 @@ from pathlib import Path
 from music21 import converter, harmony, key, note, pitch, roman, stream, chord as m21chord
 
 import paths
+import xml_common
 from analysis_common import PITCHES, banner
 
 _parser = argparse.ArgumentParser(description=__doc__)
 paths.add_args(_parser, xml=True, needs_out=False)
+xml_common.add_args(_parser)
 _args = _parser.parse_args()
 XML = paths.require(_args.xml, "MUSIC_XML")
 
@@ -23,6 +28,11 @@ XML = paths.require(_args.xml, "MUSIC_XML")
 # ---------------- Load ----------------
 banner("FILE METADATA")
 score = converter.parse(str(XML))
+BPM, _bpm_src = xml_common.score_bpm(score, _args.bpm)
+KEY, _key_src = xml_common.score_key(score, _args.key)
+ALT_KEY = xml_common.parse_key(_args.alt_key) if _args.alt_key else None
+timing = xml_common.Timing(BPM, xml_common.bar_quarters(score), _args.start_bar)
+print(f"settings    : {xml_common.describe(BPM, _bpm_src, KEY, _key_src, timing)}")
 print(f"title       : {score.metadata.title if score.metadata else '(none)'}")
 print(f"parts       : {len(score.parts)}")
 for i, p in enumerate(score.parts):
@@ -41,8 +51,8 @@ print(f"tempo marks : {tempos}")
 
 # Total length in quarter notes.
 total_ql = score.highestTime
-print(f"length      : {total_ql} quarter-notes  =  {total_ql/4:.1f} bars at 4/4")
-print(f"at 135 BPM, that's {total_ql * 60 / 135:.2f} seconds of music")
+print(f"length      : {total_ql} quarter-notes  =  {total_ql/timing.quarters_per_bar:.1f} bars")
+print(f"at {BPM:g} BPM, that's {total_ql * 60 / BPM:.2f} seconds of music")
 
 # ---------------- First-note-onset per measure to find empty leading bars ----
 banner("WHEN DOES SOUND ACTUALLY START?")
@@ -55,8 +65,8 @@ for m in part0.getElementsByClass("Measure"):
         break
 print(f"first measure with any note: {first_sounding_measure}")
 if first_sounding_measure:
-    onset_sec_at_135 = (first_sounding_measure - 1) * 4 * (60 / 135)
-    print(f"that's measure {first_sounding_measure} → ~{onset_sec_at_135:.2f}s at 135 BPM")
+    onset_sec = timing.project(first_sounding_measure)
+    print(f"that's measure {first_sounding_measure} → ~{onset_sec:.2f}s at {BPM:g} BPM")
 
 # ---------------- Chordify: collapse both staves into one chord-per-beat stream
 banner("CHORDIFY (vertical sonority per onset)")
@@ -101,15 +111,11 @@ for m in measures:
     if not pcs:
         continue
     pc_names = " ".join(PITCHES[i] for i in sorted(pcs))
-    sec_start = (m.number - 1) * 4 * (60 / 135)
+    sec_start = timing.project(m.number)
     print(f"  {m.number:>4}  {sec_start:>9.2f}  {pc_names}")
 
-# ---------------- Roman-numeral analysis per measure in D Lydian -----------
-banner("ROMAN NUMERAL ANALYSIS (interpreted relative to D Lydian)")
-
-# music21 doesn't directly know "Lydian" as a key — we build a Lydian-aware
-# label by using D major as the reference and noting the #4.
-D = key.Key("D", "major")  # 2-sharp reference; Lydian adds G#
+# ---------------- Roman-numeral analysis per measure, relative to KEY -------
+banner(f"ROMAN NUMERAL ANALYSIS (relative to {KEY})")
 
 # Group chords by measure: pick the most-prevalent harmony in each measure.
 from collections import defaultdict
@@ -135,10 +141,10 @@ for m_num in sorted(chords_per_measure.keys()):
     except Exception:
         cs = "?"
     try:
-        rn = roman.romanNumeralFromChord(c, D).figure
+        rn = roman.romanNumeralFromChord(c, KEY).figure
     except Exception:
         rn = "?"
-    sec_start = (m_num - 1) * 4 * (60 / 135)
+    sec_start = timing.project(m_num)
     print(f"  {m_num:>4}  {sec_start:>6.2f}  {pcs_str:<25}  {cs:<14}  {rn:<14}")
 
 # ---------------- Tonal-center segmentation -----------------
@@ -163,79 +169,52 @@ for i in range(len(sorted_measures) - window + 1):
     window_roots = [roots_per_measure[m] for m in window_meas]
     most_common = Counter(window_roots).most_common(1)[0][0]
     if most_common != current_center:
-        sec = (window_meas[0] - 1) * 4 * (60 / 135)
+        sec = timing.project(window_meas[0])
         print(f"  measure {window_meas[0]:>3}  (~{sec:>5.2f}s)  → root center: {most_common}")
         current_center = most_common
 
-# ---------------- D Lydian II verification (E major appearances) ---------
-banner("LYDIAN II (E major) APPEARANCES")
-e_major_measures = []
+# ---------------- Lydian II verification (major chords on scale degree 2) --
+_ii_name = KEY.tonic.transpose("M2").name
+banner(f"LYDIAN II ({_ii_name} major) APPEARANCES")
+ii_major_measures = []
 for m_num, chords in chords_per_measure.items():
     for c in chords:
         try:
-            if c.root().name == "E" and c.quality in ("major", "dominant"):
-                e_major_measures.append((m_num, c.quarterLength, c.pitches))
+            if c.root().name == _ii_name and c.quality in ("major", "dominant"):
+                ii_major_measures.append((m_num, c.quarterLength, c.pitches))
                 break
         except Exception:
             pass
 
-print(f"E-rooted major chords found in {len(e_major_measures)} measures:")
-for m_num, ql, pitches in e_major_measures[:20]:
-    sec = (m_num - 1) * 4 * (60 / 135)
+print(f"{_ii_name}-rooted major chords found in {len(ii_major_measures)} measures:")
+for m_num, ql, pitches in ii_major_measures[:20]:
+    sec = timing.project(m_num)
     pcs_str = " ".join(p.name for p in pitches)
     print(f"  measure {m_num:>3}  (~{sec:>5.2f}s)  duration {ql:.2f}  pitches: {pcs_str}")
 
-# ---------------- G-natural counter (the "out of D Lydian" diagnostic) ---
-banner("G NATURAL vs G# OCCURRENCES (the Lydian #4 test)")
-g_nat_count = 0
-g_sharp_count = 0
-g_nat_measures = set()
-g_sharp_measures = set()
-for n in score.recurse().notes:
-    if isinstance(n, note.Note):
-        ps = [n.pitch]
-    elif isinstance(n, m21chord.Chord):
-        ps = n.pitches
-    else:
-        continue
-    for p in ps:
-        if p.step == "G":
-            if p.alter == 1:  # G#
-                g_sharp_count += 1
-                g_sharp_measures.add(n.measureNumber)
-            elif p.alter == 0:  # G natural
-                g_nat_count += 1
-                g_nat_measures.add(n.measureNumber)
 
-print(f"G  natural notes  : {g_nat_count}  (in {len(g_nat_measures)} measures)")
-print(f"G# notes          : {g_sharp_count}  (in {len(g_sharp_measures)} measures)")
-print(f"G# / G ratio      : {g_sharp_count / max(g_nat_count, 1):.2f}")
-print(f"G  natural measures: {sorted(g_nat_measures)[:30]}")
+def _modal_test(title, k, plain_iv, raised_iv, plain_label, raised_label):
+    """Count the plain vs raised form of one scale degree of `k`."""
+    plain_pc, raised_pc = xml_common.degree_pcs(k, plain_iv, raised_iv)
+    plain_name = PITCHES[plain_pc]
+    raised_name = PITCHES[raised_pc]
+    banner(f"{title}: {plain_name} vs {raised_name} relative to {k}")
+    n_plain, m_plain = xml_common.count_pc(score, plain_pc)
+    n_raised, m_raised = xml_common.count_pc(score, raised_pc)
+    print(f"{plain_name:<3}({plain_label}) notes : {n_plain}  (in {len(m_plain)} measures)")
+    print(f"{raised_name:<3}({raised_label}) notes : {n_raised}  (in {len(m_raised)} measures)")
+    print(f"{raised_name} / {plain_name} ratio : {n_raised / max(n_plain, 1):.2f}")
+    print(f"{plain_name} measures : {sorted(m_plain)[:30]}")
+    print(f"{raised_name} measures : {sorted(m_raised)[:30]}")
 
-# ---------------- A vs A# (Dorian vs Aeolian diagnostic in C# section) ---
-banner("A natural vs A# OCCURRENCES (Dorian vs Aeolian diagnostic)")
-a_nat_count = a_sharp_count = 0
-a_nat_measures = set()
-a_sharp_measures = set()
-for n in score.recurse().notes:
-    if isinstance(n, note.Note):
-        ps = [n.pitch]
-    elif isinstance(n, m21chord.Chord):
-        ps = n.pitches
-    else:
-        continue
-    for p in ps:
-        if p.step == "A":
-            if p.alter == 1:  # A#
-                a_sharp_count += 1
-                a_sharp_measures.add(n.measureNumber)
-            elif p.alter == 0:
-                a_nat_count += 1
-                a_nat_measures.add(n.measureNumber)
 
-print(f"A  natural notes  : {a_nat_count}  (in {len(a_nat_measures)} measures)")
-print(f"A# notes          : {a_sharp_count}  (in {len(a_sharp_measures)} measures)")
-print(f"A# measures        : {sorted(a_sharp_measures)[:30]}")
-print(f"A  natural measures: {sorted(a_nat_measures)[:30]}")
+# The Lydian test: natural 4 vs #4 of the reference key.
+_modal_test("LYDIAN #4 TEST", KEY, "P4", "A4", "4", "#4")
+
+# The Dorian-vs-Aeolian test needs a minor key to measure against.
+if ALT_KEY is not None:
+    _modal_test("DORIAN vs AEOLIAN TEST", ALT_KEY, "m6", "M6", "b6", "6")
+else:
+    print("\n(pass --alt-key, e.g. \"C# minor\", for the Dorian-vs-Aeolian test)")
 
 print("\nDONE")

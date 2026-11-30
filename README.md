@@ -57,9 +57,10 @@ check that your install works and that the analysis is behaving.
 | `analyze_v2.py` | `--audio` | **Legacy.** Bar-level chord smoothing and per-section key detection, superseded by `analyze_v3.py` and kept for its per-section key detection. Tuned for one slow ballad (beat tracking biased toward ~70 BPM, 4/4 assumed) |
 | `analyze_v3.py` | `--audio` | Fine-grained chord track with Viterbi smoothing, Dorian-vs-Aeolian diagnostic |
 | `melody.py` | `--audio` | Monophonic pitch extraction via pyin; tests Lydian #4 vs natural 4 |
-| `xml_analyze.py` | `--xml` | Symbolic analysis: exact notes from MusicXML, Roman numerals, key signature events |
-| `xml_aligned.py` | `--xml` | Bar-by-bar chord chart with measure-to-time alignment |
-| `xml_guitars.py` | `--guitars-xml` | Pitch histograms per section for guitar/lead parts |
+| `xml_analyze.py` | `--xml` | Symbolic analysis: exact notes from MusicXML, Roman numerals, where the tonal centre moves, and the Lydian (#4) and Dorian-vs-Aeolian (6 vs b6) tests |
+| `xml_aligned.py` | `--xml` | Bar-by-bar chord chart with each measure's time in the project and in your bounce (`--start-bar`); `--focus 17-31` lists every chord event in a bar range |
+| `xml_guitars.py` | `--guitars-xml` | Pitch histograms per section for guitar/lead parts; name the sections with `--sections "intro:1-16,verse:17-32"` (default: 16-bar blocks) |
+| `xml_common.py` | — | Shared settings for the three XML scripts: tempo from the score's tempo marking, key from its key signature, both overridable with `--bpm` / `--key`, plus `--alt-key` and `--start-bar` |
 | `generate_previews.py` | `--previews` (out) | Synthesizes audio + MIDI of hypothetical chord progressions |
 | `splice_transitions.py` | `--audio`, `--previews` | Crossfades synth previews into the start of your bounce for transition auditioning |
 | `chart_export.py` | `--audio`, `--out` | Bar-by-bar chord chart from two pretrained engines (beat_this downbeats, BTC chords), written as `chart.json` for the chord-chart-maker app's **From audio analysis…** import. Needs `requirements-engines.txt` and a BTC clone; see the script's docstring |
@@ -101,6 +102,20 @@ rather than in a state file this repo would then have to keep in sync.
 The web dependencies are deliberately *not* in `requirements.txt` — the analysis
 scripts never import them, and an install that only wants tempo and chords
 should not pull an ASGI server.
+
+## MusicXML scripts: tempo and key
+
+The XML scripts read tempo from the score's first tempo marking (120 BPM if it
+has none) and the reference key from its key signature, and print which values
+they used and where each came from. A key signature can't tell a major key from
+its relative minor, so it is read as major: pass `--key "E minor"` for a
+minor-key piece. The modal tests are relative to `--key` (natural 4 vs #4) and,
+when given, `--alt-key` (b6 vs 6).
+
+```bash
+python3 xml_analyze.py --xml song.musicxml --key "D major" --alt-key "C# minor"
+python3 xml_aligned.py --xml song.musicxml --bpm 135 --start-bar 17 --focus 17-31
+```
 
 ## Output locations
 
